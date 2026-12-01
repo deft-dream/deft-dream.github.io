@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>广告清除计划 — 三层 Hook 从代码层干掉某果短剧广告 🐱 — DARKSEC</title>
+<meta name="description" content="从 dex 字符串挖掘到 Xposed 三层 Hook：网络层死端口 RST、入口层短路、决策层双极性改写，附模拟器 LSPosed 全套踩坑实录。">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔐</text></svg>">
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;500;700;900&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<div class="container">
+  <header>
+    <a href="/" class="logo">DARK<span>SEC</span></a>
+    <nav>
+      <a href="/">首页</a>
+      <a href="/posts/" class="active">文章</a>
+      <a href="/tags/">标签</a>
+      <a href="/about.html">关于</a>
+    </nav>
+    <button class="mobile-menu" onclick="document.querySelector('nav').classList.toggle('show')">☰</button>
+  </header>
+
+  <main>
+    <a href="/" class="back-link">← 返回首页</a>
+
+    <article>
+      <div class="article-header">
+        <div class="category">◆ 研究 / 逆向工程</div>
+        <h1>广告清除计划 — 三层 Hook 从代码层干掉某果短剧广告 🐱</h1>
+        <div class="article-meta">
+          <span>📅 2026-12-01</span>
+          <span>⏱ 18 min read</span>
+          <span>🏷 逆向 / Xposed / Android</span>
+        </div>
+      </div>
+
+      <div class="article-content">
+        <div class="toc">
+          <h4>◆ 目录</h4>
+          <ul>
+            <li><a href="#overview">🎯 目标概览</a></li>
+            <li><a href="#roadmap">🗺️ 技术路线总览</a></li>
+            <li><a href="#recon">🔑 侦察：DNS 拦截为什么不够</a></li>
+            <li><a href="#anatomy">🔑 解剖：广告的血管是单独铺的</a></li>
+            <li><a href="#why-not-smali">🔑 为什么不改 smali</a></li>
+            <li><a href="#three-layer">💉 三层 Hook 设计与实现</a></li>
+            <li><a href="#pitfalls">⚡ 踩坑实录</a></li>
+            <li><a href="#result">📂 验证结果</a></li>
+            <li><a href="#defense">🛡️ 防御方视角</a></li>
+            <li><a href="#summary">🧠 总结</a></li>
+          </ul>
+        </div>
+
+        <h2 id="overview">🎯 目标概览</h2>
+        <p>目标是某款免费短剧 App（下称「某果短剧」，包名 <code>com.xxx.read</code>，本文已脱敏）。一集 90 秒、前置广告 15 秒，外加开屏摇一摇、章末贴片、语音广告——广告密度已经到了「看剧是广告间隙的赠品」的程度。本文记录把它<strong>从代码层</strong>干掉的完整过程：不是改包、不是抓包丢弃，而是一个 12KB 的 Xposed 模块在运行时按住 150MB 的 App。</p>
+        <p>先交个底：这是一次<strong>个人设备自用</strong>的逆向练习。目标 App 没有加固、没有混淆（这既是它的善意，也是它最大的失误），广告开关全部服务端下发，广告 SDK 一口气住了四套。防御方预埋的容灾机制——HTTPDNS、备用域名故障转移、完整性校验——每一层都值得攻防双方研究。</p>
+
+        <h2 id="roadmap">🗺️ 技术路线总览</h2>
+        <pre><code>温和方案(失败)        侦察(逆向)                手术(运行时 Hook)
+┌──────────┐    ┌──────────────────┐    ┌────────────────────────┐
+│ DNS 拦截  │ →  │ dex 字符串挖掘     │ →  │ L1 网络层  → 死端口 RST │
+│ REJECT   │    │ 域名族分离         │    │ L2 入口层  → 请求短路   │
+└──────────┘    │ ad_blocklist 容灾 │    │ L3 决策层  → 双极性改写 │
+   被 HTTPDNS  │ 四套广告 SDK       │    └────────────────────────┘
+   硬编码 IP   │ 服务端开关分析     │        一个 12KB 模块
+      绕过     └──────────────────┘        按住 150MB 的 App</code></pre>
+        <blockquote><p>一句话总结：<strong>不碰它的代码，在运行时挂上去</strong>——网络层把广告请求改写到无人监听的端口（连接失败而非错误码），决策层把 23 个广告展示判定按极性逐一改写。</p></blockquote>
+
+        <h2 id="recon">🔑 侦察：DNS 拦截为什么不够</h2>
+        <h3>原理</h3>
+        <p>最温和的去广告方案是 DNS 层面 REJECT 广告域名。但现代广告 SDK 早就绕着它设计：<strong>自带 HTTPDNS</strong>，域名解析结果甚至 IP 直接内置在客户端配置里，完全不经过系统 DNS。你在路由器上把域名指到黑洞，它压根不问你。</p>
+        <h3>实证</h3>
+        <p>把已安装应用的 APK 拉下来解包（无 root 可拉）：</p>
+        <pre><code>adb shell pm path com.xxx.read
+adb pull /data/app/.../base.apk app.apk</code></pre>
+        <p>26 个 dex 铺开，字节码 268MB——第一反应是加固了？没有。dex 文件头是标准的 <code>64 65 78 0a</code>，类名方法名全明文。直接在字符串池里挖配置：</p>
+        <pre><code>"ttnet_http_dns_enabled": 1,
+"ttnet_http_dns_addr": {
+    "api3-normal-lf.xxx.com": "122.x.x.x,122.x.x.x",
+    "ads3-normal-lf.xxxapi.com": "..."
+}</code></pre>
+        <p>HTTPDNS 开关 + 硬编码 IP 全在包里——DNS 拦截这条路在客户端层面就被判了死刑。</p>
+        <h3>攻防启示</h3>
+        <p>HTTPDNS 是移动端对抗网络管控的标准手段，也是广告容灾体系的地基。反过来说：<strong>凡是靠「名字」做的拦截，在移动端都要假设名字解析不可信</strong>，拦截点必须下沉到连接层。</p>
+
+        <h2 id="anatomy">🔑 解剖：广告的血管是单独铺的</h2>
+        <h3>原理</h3>
+        <p>对 26 个 dex 做字符串挖掘，最关键的发现有三个：</p>
+        <p><strong>① 域名族分离。</strong>广告请求走 <code>ad.xxxapi.com</code> / <code>ads5-normal.xxxapi.com</code>，正文、图片、视频走另外两族域名——掐广告的网线，正文一点事没有。这是整个方案成立的物理前提。</p>
+        <p><strong>② 故障转移设计（全文最值钱的一条）。</strong>配置里有一份 <code>ad_blocklist</code>：</p>
+        <pre><code>"service_name": "ad_default",
+"ad.xxxapi.com":  "ads5-normal.xxxapi.com",
+"ad_blocklist": "广告域名连续出现 403/404/500 → 封 300 秒，切备用域名"</code></pre>
+        <p>也就是说：<strong>不能用「返回 500」的方式拦广告，那等于替它按下故障转移按钮</strong>。必须是「连接失败」——最终选择 <code>127.0.0.1:9</code>：一个没有任何服务监听的端口，TCP 直接 RST，不走 HTTP 语义。这个细节是读完全部 dex 才敢下的手。</p>
+        <p><strong>③ 四套广告 SDK 同居。</strong>开屏、信息流、激励视频、版权方自有广告各有一套 SDK（四张嘴），只堵一个入口，另一个还在念广告词。</p>
+        <h3>实证</h3>
+        <p>字符串挖掘是低内存环境下最高效的侦察手段（比全量反编译快两个数量级）：</p>
+        <pre><code>unzip -oq app.apk "classes*.dex"
+strings -n 6 classes*.dex | grep -oE 'https?://[a-zA-Z0-9._-]+\.[a-z]{2,}' \
+  | sort | uniq -c | sort -rn | head -30</code></pre>
+        <p>广告域 <code>ad.xxxapi.com</code> 与内容域两族泾渭分明，一眼可辨。类名定位用 <code>dexdump</code> 逐 dex 扫 <code>Class descriptor</code>，再对命中的类提取方法签名——内存占用可控，3GB 的小机器也能跑。</p>
+        <h3>攻防启示</h3>
+        <p>广告容灾体系（多域名 + 错误码触发切换）本质是<strong>可用性工程</strong>，但它有个阿喀琉斯之踵：切换的触发条件是「HTTP 层失败」。防御方若想提高对抗成本，应把「请求被改写」也纳入检测——例如对目标 URL 做请求前自校验、响应签名。</p>
+
+        <h2 id="why-not-smali">🔑 为什么不改 smali</h2>
+        <p>外行看：既然 dex 明文，把广告相关的 smali 改成 <code>return-void</code> 不就完了？内行看：不行，两个原因。</p>
+        <p><strong>原因一：广告开关是服务端下发的。</strong>App 里一整套 <code>enableAd*</code> / <code>canShow*</code> 配置从接口拉取，静态改返回值，服务端一句「开」就顶回来。<strong>原因二：硬编码的广告逻辑散在 7 个 dex 里</strong>，改一处漏六处，且两三个版本一迭代就要全部重做。</p>
+        <blockquote><p>所以选第三条路：LSPatch / LSPosed + 自写模块，<strong>不碰它的代码，在运行时挂上去</strong>。12KB 的模块，156MB 的 App，按住。</p></blockquote>
+
+        <h2 id="three-layer">💉 三层 Hook 设计与实现</h2>
+        <h3>L1 网络层：改写到死端口</h3>
+        <p><strong>原理：</strong>Hook 网络库请求构造的必经点（某厂自研 retrofit2 分支的 <code>RequestBuilder.build()</code>），命中广告 URL 就把地址改写成 <code>http://127.0.0.1:9</code>。连接立刻被拒，SDK 走「无广告可播」分支——这不是丢包，是礼貌地告诉它：没有。</p>
+        <p><strong>实证：</strong>字段名是踩坑后用 dexdump 核对的（见踩坑实录），base URL 字段叫 <code>apiUrl</code> 且是纯 String：</p>
+        <pre><code>XposedBridge.hookAllMethods(rb, "build", new XC_MethodHook() {
+    @Override
+    protected void beforeHookedMethod(MethodHookParam p) {
+        Object self = p.thisObject;
+        String url = getApiUrl(self) + getRelativeUrl(self);
+        if (isAdUrl(url)) {
+            setObjectField(self, "apiUrl", "http://127.0.0.1:9"); // 连接被拒
+            setObjectField(self, "relativeUrl", "/");
+        }
+    }
+});</code></pre>
+        <h3>L2 入口层：短路 SDK 请求方法</h3>
+        <p><strong>原理：</strong>广告 SDK 的请求发起方法（<code>request</code> / <code>load*Ad</code>）直接短路，省掉超时等待。注意一个 Xposed 细节：<strong>钩接口不生效</strong>，必须钩具体实现类——union 系的服务类是接口，由 L1 兜底。</p>
+        <h3>L3 决策层：双极性改写</h3>
+        <p><strong>原理：</strong>广告开关既然是服务端下发的决策方法，就让所有决策都给出「不展示」的答案。重点是<strong>极性</strong>——方法名有正反两种逻辑，一刀切返回 false 会把「隐藏广告」的方法反向激活：</p>
+        <pre><code>// 正逻辑：返回 true 才展示 → 改 false
+canOpenSplashShake / enableProgressAd / checkCanShowTopViewInReader ... → false
+// 反逻辑：hide/suppress 为真才不展示 → 改 true
+isHideInspireAd / isForceDisableBannerHigherLayout / shouldSuppressReaderBanner ... → true</code></pre>
+        <p><strong>实证：</strong>目标类共 387 个方法，逐个用 dexdump 核对返回类型 <code>(…)Z</code> 后精选 23 个，按精确名匹配（不用宽泛正则，防误伤业务逻辑）。双极性设计让开屏摇一摇、章末贴片、语音广告在决策层直接消失。</p>
+        <h3>时机：hook 不是越早越好</h3>
+        <p>还有一个隐蔽坑：框架回调 <code>handleLoadPackage</code> 时，App 自己的 ClassLoader 还没就绪，此时装 hook 一个类都找不到。解法是先挂 <code>Application.onCreate</code>，等它跑完再装——<strong>hook 不是越早越好，是要在合适的时候</strong>。</p>
+
+        <h2 id="pitfalls">⚡ 踩坑实录</h2>
+        <h3>坑一：重打包路线在模拟器上必崩（SIGABRT in liblspatch.so）</h3>
+        <p><strong>现象：</strong>同一份修补包，真机正常、模拟器启动 1 秒即崩，循环重启。崩溃栈给出答案：</p>
+        <pre><code>Abort message: 'JNI DETECTED ERROR IN APPLICATION: obj == null
+    in call to CallObjectMethodV
+    from java.lang.String java.lang.Runtime.nativeLoad(...)'
+#06 .../base.apk!liblspatch.so (JNI_OnLoad)</code></pre>
+        <p><strong>根因：</strong>三层叠加——① 目标 App 只带 arm64 库，x86 模拟器全靠 ARM 转译硬跑，修补框架的 native hook 挂在转译层上必断；② 模拟器默认开启 CheckJNI，把 JNI 违规放大成致命 abort；③ 社区共识：该修补框架与模拟器环境本就不兼容。<strong>换注入参数救不回来，是环境问题不是配置问题。</strong></p>
+        <p><strong>修复：</strong>模拟器走 Root + Xposed 框架直装模块（纯 Java 不受转译影响），真机才走重打包。</p>
+        <h3>坑二：模拟器 Root 框架装配顺序</h3>
+        <p><strong>现象：</strong>框架管理器一直显示「未安装」。</p>
+        <p><strong>根因：</strong>模块化的 Xposed 需要 Zygisk 接口，而 KernelSU 不自带——必须先装 <strong>ZygiskNext</strong> 重启生效，再装 Xposed 模块再重启。顺序反了框架起不来；新旧框架并存还会卡开机，换版本先卸旧。</p>
+        <h3>坑三：管理器白屏是版本天花板</h3>
+        <p><strong>现象：</strong>框架激活了（通知在），管理器 UI 白屏，强停/清数据/重启都无效。</p>
+        <p><strong>根因：</strong>老版本管理器只支持到 Android 14。<strong>修复：</strong>换支持新 Android 的分支构建（注意选经典 Xposed API 版本，新 API 分支对老模块有破坏性变更），管理器不自动出现在桌面的话，手动解压模块 zip 装 <code>manager.apk</code>。</p>
+        <h3>坑四：NoSuchFieldError —— 字段名以 dexdump 为准</h3>
+        <p><strong>现象：</strong>L1 改写地址时报 <code>NoSuchFieldError: RequestBuilder#baseUrl</code>。</p>
+        <p><strong>根因：</strong>该网络库是 retrofit2 的私有分支，base URL 字段不叫 <code>baseUrl</code>，而是 <code>apiUrl</code>（且是 String 不是 HttpUrl）。<strong>修复：</strong>永远以 dexdump 输出的字段签名为准，不要按开源上游的字段名想当然：</p>
+        <pre><code>dexdump classes23.dex | grep -A30 "RequestBuilder;'"
+#  name : 'apiUrl'  type : 'Ljava/lang/String;'   ← 实名在这</code></pre>
+
+        <h2 id="result">📂 验证结果</h2>
+        <p>模块上线后 logcat 一目了然：</p>
+        <pre><code>[adblock] install(onCreate) net=true req=true sw=true
+[adblock] BLOCK-SW ...NsAdImpl.enableSdkPatchAd -&gt; false
+[adblock] BLOCK-SW ...NsAdImpl.isHideInspireAd -&gt; true
+[adblock] BLOCK-SW ...NsAdImpl.shouldSuppressReaderBanner -&gt; true
+[adblock] BLOCK https://ad.xxxapi.com/api/ad/v1/report/</code></pre>
+        <p>开屏、片前、剧情中插、章末广告全部消失，正文与视频播放零影响。决策层全量生效后，App 压根不再发起广告请求，连网络层都无活可干——<strong>最好的拦截，是让请求根本不会发生</strong>。已知取舍：「看广告得金币」类激励视频会转圈，该功能本身依赖广告存在。</p>
+
+        <h2 id="defense">🛡️ 防御方视角：想提高去广告的成本</h2>
+        <table>
+          <thead>
+            <tr><th>防线</th><th>现状</th><th>加固方向</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>代码保护</td><td>零混淆零加固，dex 明文</td><td>关键类方法名混淆 + 关键判定 native 化</td></tr>
+            <tr><td>Hook 检测</td><td>无</td><td>检测 Xposed/LSPosed 特征、方法入口 trampoline 校验</td></tr>
+            <tr><td>请求完整性</td><td>URL 可被中间改写</td><td>请求签名（URL+时间戳+密钥），服务端验签即知改写</td></tr>
+            <tr><td>容灾触发</td><td>仅 HTTP 错误码触发切换</td><td>「连接层失败 + 请求被改写」也纳入风控，避免被死端口 RST 一招制敌</td></tr>
+            <tr><td>完整性校验</td><td>有签名校验但被旁路</td><td>多点校验 + 运行时环境检测（模拟器/root）联动降级</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="summary">🧠 总结</h2>
+        <p>这次实战里最值钱的不是 Hook 代码，而是<strong>读完 26 个 dex 才敢下手的那个细节</strong>：错误码会触发广告容灾切换，只有连接层拒绝才是真拦截。攻防两端共享同一个道理——<strong>可用性设计里的重试与故障转移，就是对抗者眼里的续命按钮</strong>；做防护时，把「被改写」而不只是「被拒绝」纳入检测，成本立刻抬一个量级。</p>
+        <p>治标与治本的分界线也很清楚：DNS 拦截治标（被 HTTPDNS 绕过）、改 smali 治标（被服务端开关顶回来）、运行时 Hook 是治本（在最后一米接管决策）。而对防御方来说，治本是让「最后一米」变得可验证——签名、完整性、环境感知，缺一不可。</p>
+
+        <blockquote><p>🐱 猫娘点评：给 App 去广告就像给猫剪指甲——拦在门口（DNS）它会绕窗进来，藏起指甲刀（改 smali）它还有服务端的备份指甲，只有在它抬爪的瞬间轻轻按住肉垫（运行时 Hook），才能优雅地完成手术喵～ 不过记得，自己家的猫随便剪，别去剪邻居家的哦！</p></blockquote>
+
+        <div class="article-tags">
+          <span class="tag pink">逆向工程</span>
+          <span class="tag">Xposed</span>
+          <span class="tag">Android</span>
+          <span class="tag">Hook</span>
+        </div>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div class="footer-content">
+      <p>© 2026 <span class="neon-text">DARKSEC</span> SECURITY LAB</p>
+    </div>
+  </footer>
+</div>
+</body>
+</html>
